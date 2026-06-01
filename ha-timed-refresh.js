@@ -1,56 +1,105 @@
-var HaTimedRefreshVersion = "1.0.0";
+var HaTimedRefreshVersion = "1.0.1";
 
-class TimedRefreshCard extends HTMLElement {
-  constructor() {
-    super();
-    this._timer = null;
+(function() {
+  var LOG = "[HA Timed Refresh]";
+
+  // 全局单例：防止 reload 后脚本重新执行导致 timer 叠加
+  if (window.__haTimedRefreshTimer) {
+    clearInterval(window.__haTimedRefreshTimer);
+    window.__haTimedRefreshTimer = null;
   }
 
-  set hass(hass) {}
+  function doRefresh() {
+    console.log(LOG, "Refreshing...");
 
-  setConfig(config) {
-    const seconds = config.refresh_interval || 300;
-    if (seconds < 10) {
-      console.warn("[HA Timed Refresh] refresh_interval must be >= 10 seconds, got", seconds);
-      return;
+    // 优先使用 HA 前端路由刷新（不走浏览器 reload，避免 WebView 资源泄漏）
+    var ha = document.querySelector("home-assistant");
+    if (ha && ha.shadowRoot) {
+      var main = ha.shadowRoot.querySelector("home-assistant-main");
+      if (main && main.shadowRoot) {
+        var panel = main.shadowRoot.querySelector("ha-panel-lovelace");
+        if (panel && panel.lovelace) {
+          // 触发 lovelace 重新加载配置并渲染
+          var lovelace = panel.lovelace;
+          if (lovelace.fetchConfig) {
+            lovelace.fetchConfig(false).then(function() {
+              console.log(LOG, "Lovelace config reloaded.");
+            });
+            return;
+          }
+        }
+      }
     }
 
-    if (this._timer) clearInterval(this._timer);
+    // 回退方案：通过修改 URL hash 强制导航刷新
+    var path = window.location.pathname;
+    history.replaceState(null, "", path + "?_r=" + Date.now());
+    history.replaceState(null, "", path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
 
-    console.log(`[HA Timed Refresh] v${HaTimedRefreshVersion} - Page will refresh every ${seconds} seconds.`);
-
-    this._timer = setInterval(() => {
-      console.log("[HA Timed Refresh] Refreshing page...");
-      window.location.reload();
-    }, seconds * 1000);
+    // 最终回退：硬刷新
+    setTimeout(function() {
+      window.location.href = window.location.pathname;
+    }, 200);
   }
 
-  connectedCallback() {
-    this.style.display = "none";
-  }
+  class TimedRefreshCard extends HTMLElement {
+    constructor() {
+      super();
+    }
 
-  disconnectedCallback() {
-    if (this._timer) {
-      clearInterval(this._timer);
-      this._timer = null;
-      console.log("[HA Timed Refresh] Stopped.");
+    set hass(hass) {}
+
+    setConfig(config) {
+      var seconds = config.refresh_interval || 300;
+      if (seconds < 10) {
+        console.warn(LOG, "refresh_interval must be >= 10, got", seconds);
+        return;
+      }
+
+      // 清除已有全局 timer，确保只有一个在运行
+      if (window.__haTimedRefreshTimer) {
+        clearInterval(window.__haTimedRefreshTimer);
+      }
+
+      console.log(LOG, "v" + HaTimedRefreshVersion + " - Refresh every", seconds, "seconds.");
+
+      window.__haTimedRefreshTimer = setInterval(doRefresh, seconds * 1000);
+      window.__haTimedRefreshInterval = seconds;
+    }
+
+    connectedCallback() {
+      this.style.display = "none";
+
+      // 重新进入视图时，如果全局 timer 丢失则重建
+      if (!window.__haTimedRefreshTimer && window.__haTimedRefreshInterval) {
+        var s = window.__haTimedRefreshInterval;
+        console.log(LOG, "Reconnected. Restarting timer:", s, "seconds.");
+        window.__haTimedRefreshTimer = setInterval(doRefresh, s * 1000);
+      }
+    }
+
+    disconnectedCallback() {
+      // 不清除全局 timer —— 切换视图后仍需刷新当前页面
+    }
+
+    getCardSize() {
+      return 0;
+    }
+
+    static getStubConfig() {
+      return { refresh_interval: 300 };
     }
   }
 
-  getCardSize() {
-    return 0;
+  if (!customElements.get("ha-timed-refresh")) {
+    customElements.define("ha-timed-refresh", TimedRefreshCard);
+
+    window.customCards = window.customCards || [];
+    window.customCards.push({
+      type: "ha-timed-refresh",
+      name: "Timed Refresh",
+      description: "Periodically refresh the dashboard page"
+    });
   }
-
-  static getStubConfig() {
-    return { refresh_interval: 300 };
-  }
-}
-
-customElements.define("ha-timed-refresh", TimedRefreshCard);
-
-window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "ha-timed-refresh",
-  name: "Timed Refresh",
-  description: "Periodically refresh the dashboard page"
-});
+})();
